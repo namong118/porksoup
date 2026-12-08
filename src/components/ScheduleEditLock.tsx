@@ -1,19 +1,23 @@
 import { useState, useEffect, useCallback } from 'react'
 import { supabase } from '../lib/supabase'
 import type { Member } from '../types'
-import { sha256Hex, getStoredUnlockHash, setStoredUnlockHash, clearStoredUnlockHash } from '../lib/editLock'
+import { getStoredUnlockToken, setStoredUnlockToken, clearStoredUnlockToken } from '../lib/editLock'
 
 type Mode = 'loading' | 'not-admin' | 'setup' | 'locked' | 'unlocked'
 
+type LockState = { is_admin: boolean; has_password: boolean; unlocked: boolean }
+
+// 비밀번호 해시는 브라우저로 내려오지 않는다. 확인·설정은 모두 서버 RPC 가 한다.
+// (supabase-schema.sql 의 "관리자 비밀번호를 브라우저에서 읽을 수 없게 옮김" 마이그레이션)
 export default function ScheduleEditLock({ member, onCanEditChange }: {
   member: Member | null | undefined
   onCanEditChange: (canEdit: boolean) => void
 }) {
   const [mode, setMode] = useState<Mode>('loading')
-  const [passwordHash, setPasswordHash] = useState<string | null>(null)
   const [input, setInput] = useState('')
   const [input2, setInput2] = useState('')
   const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
   const [changing, setChanging] = useState(false)
   const [changeCurrent, setChangeCurrent] = useState('')
   const [changeNew, setChangeNew] = useState('')
@@ -22,12 +26,14 @@ export default function ScheduleEditLock({ member, onCanEditChange }: {
 
   const refresh = useCallback(async () => {
     if (!member) { setMode('not-admin'); onCanEditChange(false); return }
-    const { data } = await supabase.from('members').select('is_admin, edit_password_hash').eq('id', member.id).single()
-    if (!data?.is_admin) { setMode('not-admin'); onCanEditChange(false); return }
-    setPasswordHash(data.edit_password_hash ?? null)
-    if (!data.edit_password_hash) { setMode('setup'); onCanEditChange(false); return }
-    const stored = getStoredUnlockHash(member.id)
-    if (stored && stored === data.edit_password_hash) {
+    const { data, error: rpcError } = await supabase.rpc('get_edit_lock_state', {
+      p_member_id: member.id,
+      p_token: getStoredUnlockToken(member.id),
+    })
+    const state = data as LockState | null
+    if (rpcError || !state?.is_admin) { setMode('not-admin'); onCanEditChange(false); return }
+    if (!state.has_password) { setMode('setup'); onCanEditChange(false); return }
+    if (state.unlocked) {
       setMode('unlocked'); onCanEditChange(true)
     } else {
       setMode('locked'); onCanEditChange(false)
@@ -43,11 +49,13 @@ export default function ScheduleEditLock({ member, onCanEditChange }: {
     setError('')
     if (input.length < 4) { setError('4자 이상 입력하세요'); return }
     if (input !== input2) { setError('비밀번호가 서로 다릅니다'); return }
-    const hash = await sha256Hex(input)
-    const { error: dbError } = await supabase.from('members').update({ edit_password_hash: hash }).eq('id', member!.id)
-    if (dbError) { setError('저장 실패: ' + dbError.message); return }
-    setStoredUnlockHash(member!.id, hash)
-    setPasswordHash(hash)
+    setBusy(true)
+    const { data: token, error: rpcError } = await supabase.rpc('set_edit_password', {
+      p_member_id: member!.id, p_current: null, p_new: input,
+    })
+    setBusy(false)
+    if (rpcError || !token) { setError('저장 실패: ' + (rpcError?.message ?? '알 수 없는 오류')); return }
+    setStoredUnlockToken(member!.id, token as string)
     setInput(''); setInput2('')
     setMode('unlocked')
     onCanEditChange(true)
@@ -55,31 +63,36 @@ export default function ScheduleEditLock({ member, onCanEditChange }: {
 
   async function submitUnlock() {
     setError('')
-    const hash = await sha256Hex(input)
-    if (hash !== passwordHash) { setError('비밀번호가 틀렸습니다'); return }
-    setStoredUnlockHash(member!.id, hash)
+    setBusy(true)
+    const { data: token, error: rpcError } = await supabase.rpc('verify_edit_password', {
+      p_member_id: member!.id, p_password: input,
+    })
+    setBusy(false)
+    if (rpcError) { setError('확인 실패: ' + rpcError.message); return }
+    if (!token) { setError('비밀번호가 틀렸습니다'); return }
+    setStoredUnlockToken(member!.id, token as string)
     setInput('')
     setMode('unlocked')
     onCanEditChange(true)
   }
 
   function lockAgain() {
-    clearStoredUnlockHash(member!.id)
+    clearStoredUnlockToken(member!.id)
     setMode('locked')
     onCanEditChange(false)
   }
 
   async function submitChangePassword() {
     setChangeError('')
-    const currentHash = await sha256Hex(changeCurrent)
-    if (currentHash !== passwordHash) { setChangeError('현재 비밀번호가 틀렸습니다'); return }
     if (changeNew.length < 4) { setChangeError('4자 이상 입력하세요'); return }
     if (changeNew !== changeNew2) { setChangeError('새 비밀번호가 서로 다릅니다'); return }
-    const newHash = await sha256Hex(changeNew)
-    const { error: dbError } = await supabase.from('members').update({ edit_password_hash: newHash }).eq('id', member!.id)
-    if (dbError) { setChangeError('저장 실패: ' + dbError.message); return }
-    setStoredUnlockHash(member!.id, newHash)
-    setPasswordHash(newHash)
+    setBusy(true)
+    const { data: token, error: rpcError } = await supabase.rpc('set_edit_password', {
+      p_member_id: member!.id, p_current: changeCurrent, p_new: changeNew,
+    })
+    setBusy(false)
+    if (rpcError || !token) { setChangeError(rpcError?.message ?? '저장 실패'); return }
+    setStoredUnlockToken(member!.id, token as string)
     setChangeCurrent(''); setChangeNew(''); setChangeNew2('')
     setChanging(false)
   }
@@ -95,7 +108,7 @@ export default function ScheduleEditLock({ member, onCanEditChange }: {
           <input type="password" value={input2} onChange={e => setInput2(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && submitSetup()}
             placeholder="비밀번호 확인" className="bg-gray-700 rounded px-2 py-1 text-xs outline-none focus:ring-1 ring-yellow-500 w-32" />
-          <button onClick={submitSetup} className="text-xs bg-yellow-700 hover:bg-yellow-600 text-yellow-100 px-3 py-1 rounded-lg font-medium">설정</button>
+          <button onClick={submitSetup} disabled={busy} className="text-xs bg-yellow-700 hover:bg-yellow-600 text-yellow-100 px-3 py-1 rounded-lg font-medium">설정</button>
           {error && <span className="text-xs text-red-400">{error}</span>}
         </div>
       </div>
@@ -110,7 +123,7 @@ export default function ScheduleEditLock({ member, onCanEditChange }: {
           <input type="password" value={input} onChange={e => setInput(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && submitUnlock()}
             placeholder="비밀번호" className="bg-gray-800 rounded px-2 py-1 text-xs outline-none focus:ring-1 ring-blue-500 w-32" />
-          <button onClick={submitUnlock} className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded-lg font-medium">잠금 해제</button>
+          <button onClick={submitUnlock} disabled={busy} className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded-lg font-medium">잠금 해제</button>
           {error && <span className="text-xs text-red-400">{error}</span>}
         </div>
       </div>
@@ -133,7 +146,7 @@ export default function ScheduleEditLock({ member, onCanEditChange }: {
           <input type="password" value={changeNew2} onChange={e => setChangeNew2(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && submitChangePassword()}
             placeholder="새 비밀번호 확인" className="bg-gray-800 rounded px-2 py-1 text-xs outline-none focus:ring-1 ring-blue-500 w-28" />
-          <button onClick={submitChangePassword} className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded-lg font-medium">변경</button>
+          <button onClick={submitChangePassword} disabled={busy} className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded-lg font-medium">변경</button>
           {changeError && <span className="text-xs text-red-400">{changeError}</span>}
         </div>
       )}

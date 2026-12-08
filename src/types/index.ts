@@ -8,7 +8,6 @@ export interface Member {
   color: string
   created_at: string
   is_admin?: boolean
-  edit_password_hash?: string | null
 }
 
 export const MEMBER_COLORS = [
