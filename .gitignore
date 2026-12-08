@@ -24,3 +24,8 @@ dist-ssr
 *.sw?
 
 .vercel
+
+# env (Vercel 환경 변수로 관리)
+.env
+.env.*
+!.env.example
